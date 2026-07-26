@@ -10,6 +10,7 @@ using McpUnity.Services;
 using McpUnity.Utils;
 using WebSocketSharp.Server;
 using System.IO;
+using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
 using UnityEditor.Callbacks;
@@ -214,34 +215,90 @@ namespace McpUnity.Unity
                 return;
             }
 
-            int boundPort = McpNativeSocket.GetBoundPort(handle);
-            if (boundPort < 0)
+            // Whether the port came free is decided by trying to bind it, not by interpreting the
+            // handle. An earlier version treated a getsockname failure as proof that Stop() had
+            // closed the socket and dropped the record on that basis; the port stayed bound anyway,
+            // and dropping the record threw away the only reference that could still release it.
+            // A bind either succeeds or it does not, and that is the thing we actually care about.
+            if (IsPortFree(recordedPort))
             {
-                // The handle no longer resolves to a bound socket, so Stop() did close it.
                 McpListenerHandleStore.Clear();
                 return;
             }
 
-            if (boundPort != recordedPort)
-            {
-                // The handle has been recycled and now names something else. Leave it alone.
-                McpListenerHandleStore.Clear();
-                return;
-            }
+            int boundPort = McpNativeSocket.GetBoundPort(handle, out int winsockError);
+            McpLogger.LogWarning(
+                $"Port {recordedPort} is still bound after WebSocketServer.Stop() returned. " +
+                $"Recorded handle 0x{handle.ToInt64():X}, getsockname reports port {boundPort}" +
+                (winsockError != 0 ? $" (Winsock error {winsockError})" : string.Empty) + ".");
 
-            if (McpNativeSocket.Close(handle))
+            if (boundPort == recordedPort && McpNativeSocket.Close(handle))
             {
-                McpLogger.LogWarning(
-                    $"WebSocketServer.Stop() returned without closing the listening socket, so port " +
-                    $"{boundPort} was released directly.");
-                McpListenerHandleStore.Clear();
-            }
-            else
-            {
-                // Keep the record: the port is still held and this handle is the only way to it.
+                if (IsPortFree(recordedPort))
+                {
+                    McpLogger.LogWarning($"Closed the listening socket directly; port {recordedPort} released.");
+                    McpListenerHandleStore.Clear();
+                    return;
+                }
+
                 McpLogger.LogError(
-                    $"WebSocketServer.Stop() left the listening socket open on port {boundPort} and it " +
-                    "could not be closed. Use Reclaim Port and Start Server to try again.");
+                    $"The recorded socket was closed but port {recordedPort} is still bound, so something " +
+                    "else is holding it as well.");
+                McpListenerHandleStore.Clear();
+                return;
+            }
+
+            // Keep the record. The port is still held, and while this handle may not be the answer,
+            // discarding it guarantees there is nothing left to try.
+            McpLogger.LogError(
+                $"Could not release port {recordedPort} from the recorded handle. Use Reclaim Port and " +
+                "Start Server, and if that also fails the holder is outside this Editor session.");
+        }
+
+        /// <summary>
+        /// Reports whether the port can be bound again, which is the only direct evidence that a
+        /// listener really let go of it.
+        ///
+        /// Both loopback families are tested because the server binds whatever "localhost" resolves
+        /// to, which on a dual-stack Windows machine is the IPv6 loopback. Testing only IPv4 would
+        /// call a port free while the socket that matters is still listening on ::1. The bind is
+        /// exclusive so that a listener holding the port with SO_REUSEADDR still counts as holding
+        /// it, and does not listen, so the probe can never accept a connection meant for the server.
+        /// </summary>
+        private static bool IsPortFree(int port)
+        {
+            return CanBind(IPAddress.IPv6Loopback, port) && CanBind(IPAddress.Loopback, port);
+        }
+
+        private static bool CanBind(IPAddress address, int port)
+        {
+            Socket probe = null;
+            try
+            {
+                probe = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+                probe.ExclusiveAddressUse = true;
+                probe.Bind(new IPEndPoint(address, port));
+                return true;
+            }
+            catch (SocketException)
+            {
+                return false;
+            }
+            catch (Exception)
+            {
+                // The family is unavailable on this machine, so it cannot be holding the port.
+                return true;
+            }
+            finally
+            {
+                try
+                {
+                    probe?.Close();
+                }
+                catch (Exception ex)
+                {
+                    McpLogger.LogWarning($"Error releasing the port probe socket: {ex.Message}");
+                }
             }
         }
 
@@ -298,32 +355,34 @@ namespace McpUnity.Unity
                 return;
             }
 
-            int boundPort = McpNativeSocket.GetBoundPort(handle);
-            if (boundPort < 0)
+            if (IsPortFree(port))
             {
-                // Already closed; the record is just stale.
+                // Nothing is holding it, so the record describes a socket that is already gone.
                 McpListenerHandleStore.Clear();
                 return;
             }
+
+            int boundPort = McpNativeSocket.GetBoundPort(handle, out int winsockError);
+            McpLogger.LogWarning(
+                $"Reclaiming port {port}: recorded handle 0x{handle.ToInt64():X}, getsockname reports " +
+                $"port {boundPort}" + (winsockError != 0 ? $" (Winsock error {winsockError})" : string.Empty) + ".");
 
             if (boundPort != port || recordedPort != port)
             {
                 McpLogger.LogWarning(
-                    $"The recorded handle is bound to port {boundPort}, not {port}, so it is not the " +
-                    "listener we are looking for and will be left alone.");
+                    $"The recorded handle does not name a socket bound to port {port}, so it will be " +
+                    "left alone.");
+                return;
+            }
+
+            if (McpNativeSocket.Close(handle) && IsPortFree(port))
+            {
+                McpLogger.LogWarning($"Reclaimed port {port} from a listener left behind by an earlier domain reload.");
                 McpListenerHandleStore.Clear();
                 return;
             }
 
-            if (McpNativeSocket.Close(handle))
-            {
-                McpLogger.LogWarning($"Reclaimed port {port} from a listener left behind by an earlier domain reload.");
-                McpListenerHandleStore.Clear();
-            }
-            else
-            {
-                McpLogger.LogError($"Could not close the listener still holding port {port}.");
-            }
+            McpLogger.LogError($"Could not release port {port} from the recorded handle.");
         }
 
         /// <summary>

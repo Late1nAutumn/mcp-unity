@@ -35,6 +35,17 @@ namespace McpUnity.Unity
         /// </summary>
         public static int GetBoundPort(IntPtr handle)
         {
+            return GetBoundPort(handle, out _);
+        }
+
+        /// <summary>
+        /// As above, additionally reporting the Winsock error so a failure can be told apart from a
+        /// handle that simply is not a socket.
+        /// </summary>
+        public static int GetBoundPort(IntPtr handle, out int winsockError)
+        {
+            winsockError = 0;
+
             if (handle == IntPtr.Zero)
             {
                 return -1;
@@ -49,6 +60,7 @@ namespace McpUnity.Unity
 
                 if (getsockname(handle, buffer, ref length) != 0)
                 {
+                    winsockError = Marshal.GetLastWin32Error();
                     return -1;
                 }
 
