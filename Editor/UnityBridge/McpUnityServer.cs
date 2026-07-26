@@ -42,6 +42,11 @@ namespace McpUnity.Unity
         private const int DelayedStartMaxAttempts = 10;
         private static readonly double[] DelayedStartRetryDelaySeconds = { 0.25d, 0.5d, 1d, 2d, 3d, 5d };
 
+        // Extra delay after Stop() to allow the OS to release the TCP port (TIME_WAIT).
+        // Without this, immediately re-creating a WebSocketServer on the same port can fail
+        // with AddressAlreadyInUse under Mono/Unity on Windows.
+        private const double PortReleaseDelaySeconds = 1.0d;
+
         private WebSocketServer _webSocketServer;
         private CancellationTokenSource _cts;
         private TestRunnerService _testRunnerService;
@@ -148,7 +153,8 @@ namespace McpUnity.Unity
         public void RestartServer()
         {
             StopServer();
-            ScheduleStartServer(requireAutoStart: false, reason: "manual restart");
+            // Schedule restart with a delay that allows the OS to release the port
+            ScheduleStartServer(requireAutoStart: false, reason: "manual restart", delayOverrideSeconds: PortReleaseDelaySeconds);
         }
 
         /// <summary>
@@ -346,7 +352,7 @@ namespace McpUnity.Unity
             return DelayedStartRetryDelaySeconds[delayIndex];
         }
 
-        private void ScheduleStartServer(bool requireAutoStart, string reason, int attempt = 1)
+        private void ScheduleStartServer(bool requireAutoStart, string reason, int attempt = 1, double? delayOverrideSeconds = null)
         {
             int normalizedAttempt = Math.Min(Math.Max(attempt, 1), DelayedStartMaxAttempts);
             if (_delayedStartScheduled)
@@ -361,7 +367,11 @@ namespace McpUnity.Unity
             _delayedStartRequiresAutoStart = requireAutoStart;
             _delayedStartAttempt = normalizedAttempt;
             _delayedStartReason = reason;
-            double delaySeconds = GetDelayedStartDelaySeconds(normalizedAttempt);
+            
+            // Use the override delay if provided (e.g., when restarting after stopping),
+            // otherwise use the standard retry delay based on attempt count.
+            double delaySeconds = delayOverrideSeconds ?? GetDelayedStartDelaySeconds(normalizedAttempt);
+            
             _delayedStartEarliestTime = EditorApplication.timeSinceStartup + delaySeconds;
             McpLogger.LogInfo($"WebSocket server start scheduled in {delaySeconds:0.##}s ({reason}, attempt {normalizedAttempt}/{DelayedStartMaxAttempts}).");
             EditorApplication.delayCall += StartServerAfterDelay;
@@ -743,7 +753,7 @@ namespace McpUnity.Unity
             
             if (McpUnitySettings.Instance.AutoStartServer && !_instance.IsListening)
             {
-                _instance.ScheduleStartServer(requireAutoStart: true, reason: "assembly reload");
+                _instance.ScheduleStartServer(requireAutoStart: true, reason: "assembly reload", delayOverrideSeconds: PortReleaseDelaySeconds);
             }
         }
 
@@ -777,7 +787,7 @@ namespace McpUnity.Unity
                     // didn't, this is the only thing that brings it back.
                     if (!_instance.IsListening && McpUnitySettings.Instance.AutoStartServer)
                     {
-                        _instance.ScheduleStartServer(requireAutoStart: true, reason: "entered play mode");
+                        _instance.ScheduleStartServer(requireAutoStart: true, reason: "entered play mode", delayOverrideSeconds: PortReleaseDelaySeconds);
                     }
                     break;
                 case PlayModeStateChange.ExitingPlayMode:
@@ -786,7 +796,7 @@ namespace McpUnity.Unity
                     // Returned to Edit Mode
                     if (!_instance.IsListening && McpUnitySettings.Instance.AutoStartServer)
                     {
-                        _instance.ScheduleStartServer(requireAutoStart: true, reason: "entered edit mode");
+                        _instance.ScheduleStartServer(requireAutoStart: true, reason: "entered edit mode", delayOverrideSeconds: PortReleaseDelaySeconds);
                     }
                     break;
             }
