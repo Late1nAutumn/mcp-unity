@@ -186,11 +186,62 @@ namespace McpUnity.Unity
                 _webSocketServer = null;
                 Clients.Clear();
 
-                // The listener this recorded is gone, so the record must not outlive it -- otherwise
-                // the reclaim action would later act on a handle that has already been closed.
-                McpListenerHandleStore.Clear();
+                ReleaseListenerIfStopLeftItOpen();
 
                 McpLogger.LogInfo("WebSocket server stopped and resources cleaned up.");
+            }
+        }
+
+        /// <summary>
+        /// Confirms the listening socket is really closed once Stop() has returned, and closes it
+        /// directly when it is not.
+        ///
+        /// Stop() cannot be taken at its word here. Observed in the Editor: it runs to completion,
+        /// returns without throwing and logs nothing, while the socket stays in LISTENING and the
+        /// port stays taken -- so the next start fails with AddressAlreadyInUse even though the
+        /// stop looked completely clean. Asking the OS what the recorded handle actually is settles
+        /// it: a handle that no longer resolves belongs to a socket that really was closed, and one
+        /// that still reports the port belongs to a socket Stop() left behind.
+        ///
+        /// The record is only dropped once the socket is known to be gone. Dropping it while the
+        /// socket is still open would throw away the one reference that can still release the port,
+        /// and after the next domain reload nothing would be able to reach it at all.
+        /// </summary>
+        private static void ReleaseListenerIfStopLeftItOpen()
+        {
+            if (!McpListenerHandleStore.TryLoad(out int recordedPort, out IntPtr handle))
+            {
+                return;
+            }
+
+            int boundPort = McpNativeSocket.GetBoundPort(handle);
+            if (boundPort < 0)
+            {
+                // The handle no longer resolves to a bound socket, so Stop() did close it.
+                McpListenerHandleStore.Clear();
+                return;
+            }
+
+            if (boundPort != recordedPort)
+            {
+                // The handle has been recycled and now names something else. Leave it alone.
+                McpListenerHandleStore.Clear();
+                return;
+            }
+
+            if (McpNativeSocket.Close(handle))
+            {
+                McpLogger.LogWarning(
+                    $"WebSocketServer.Stop() returned without closing the listening socket, so port " +
+                    $"{boundPort} was released directly.");
+                McpListenerHandleStore.Clear();
+            }
+            else
+            {
+                // Keep the record: the port is still held and this handle is the only way to it.
+                McpLogger.LogError(
+                    $"WebSocketServer.Stop() left the listening socket open on port {boundPort} and it " +
+                    "could not be closed. Use Reclaim Port and Start Server to try again.");
             }
         }
 
@@ -214,6 +265,10 @@ namespace McpUnity.Unity
             // unsubscribing, and this runs on the same thread the retry would, so neither can be
             // half way through when the other starts.
             CancelScheduledStart();
+
+            // Stopping already releases the socket when Stop() leaves it open, so by the time this
+            // returns the common case is dealt with. What is left for the reclaim below is a
+            // listener stranded by an earlier domain reload, which no live object refers to.
             StopServer();
 
             ReclaimRecordedListener(port);
@@ -222,32 +277,31 @@ namespace McpUnity.Unity
             if (result == StartServerResult.Started)
             {
                 McpLogger.LogInfo($"Server started on port {port}.");
+                return;
             }
-            else
-            {
-                McpLogger.LogError($"Server did not start after reclaiming port {port} (result: {result}).");
-            }
+
+            McpLogger.LogError(
+                $"Port {port} is still held after reclaiming (result: {result}). No handle recorded by " +
+                "this Editor session is holding it, so the owner is either another process or a " +
+                "listener from an earlier Editor session, and only restarting the Editor can clear " +
+                "that. Alternatively change the port and point the MCP client at the new one.");
         }
 
         /// <summary>
         /// Closes the recorded listener handle, refusing to touch anything that is not demonstrably
-        /// a socket bound to the expected port.
+        /// a socket still bound to the expected port.
         /// </summary>
         private static void ReclaimRecordedListener(int port)
         {
             if (!McpListenerHandleStore.TryLoad(out int recordedPort, out IntPtr handle))
             {
-                McpLogger.LogWarning(
-                    "No listener handle was recorded for this Editor session, so there is nothing to " +
-                    "reclaim. If the port is taken, the holder is either another process or a listener " +
-                    "from an earlier Editor session, and only restarting the Editor can clear that.");
                 return;
             }
 
             int boundPort = McpNativeSocket.GetBoundPort(handle);
             if (boundPort < 0)
             {
-                McpLogger.LogWarning("The recorded listener handle is no longer a bound socket; nothing to reclaim.");
+                // Already closed; the record is just stale.
                 McpListenerHandleStore.Clear();
                 return;
             }
