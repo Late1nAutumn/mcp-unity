@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
@@ -12,7 +12,6 @@ using WebSocketSharp.Server;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
-using System.Reflection;
 using UnityEditor.Callbacks;
 
 namespace McpUnity.Unity
@@ -187,72 +186,54 @@ namespace McpUnity.Unity
                 _webSocketServer = null;
                 Clients.Clear();
 
-                ReleaseListenerIfStopLeftItOpen();
+                ReleaseStrandedListeners(McpUnitySettings.Instance.Port, "after WebSocketServer.Stop() returned");
 
                 McpLogger.LogInfo("WebSocket server stopped and resources cleaned up.");
             }
         }
 
         /// <summary>
-        /// Confirms the listening socket is really closed once Stop() has returned, and closes it
-        /// directly when it is not.
+        /// Closes any listening socket still holding the port once Stop() has returned.
         ///
-        /// Stop() cannot be taken at its word here. Observed in the Editor: it runs to completion,
-        /// returns without throwing and logs nothing, while the socket stays in LISTENING and the
-        /// port stays taken -- so the next start fails with AddressAlreadyInUse even though the
-        /// stop looked completely clean. Asking the OS what the recorded handle actually is settles
-        /// it: a handle that no longer resolves belongs to a socket that really was closed, and one
-        /// that still reports the port belongs to a socket Stop() left behind.
-        ///
-        /// The record is only dropped once the socket is known to be gone. Dropping it while the
-        /// socket is still open would throw away the one reference that can still release the port,
-        /// and after the next domain reload nothing would be able to reach it at all.
+        /// Stop() cannot be taken at its word. Observed in the Editor: it runs to completion,
+        /// returns without throwing and logs nothing, while the port stays taken -- so the next
+        /// start fails with AddressAlreadyInUse even though the stop looked completely clean.
         /// </summary>
-        private static void ReleaseListenerIfStopLeftItOpen()
+        private static void ReleaseStrandedListeners(int port, string context)
         {
-            if (!McpListenerHandleStore.TryLoad(out int recordedPort, out IntPtr handle))
+            // Whether the port came free is decided by trying to bind it. A bind either succeeds or
+            // it does not, with no interpretation standing between the answer and the question.
+            if (IsPortFree(port))
             {
                 return;
             }
 
-            // Whether the port came free is decided by trying to bind it, not by interpreting the
-            // handle. An earlier version treated a getsockname failure as proof that Stop() had
-            // closed the socket and dropped the record on that basis; the port stayed bound anyway,
-            // and dropping the record threw away the only reference that could still release it.
-            // A bind either succeeds or it does not, and that is the thing we actually care about.
-            if (IsPortFree(recordedPort))
+            List<IntPtr> listeners = McpNativeSocket.FindListeners(port);
+            if (listeners.Count == 0)
             {
-                McpListenerHandleStore.Clear();
-                return;
-            }
-
-            int boundPort = McpNativeSocket.GetBoundPort(handle, out int winsockError);
-            McpLogger.LogWarning(
-                $"Port {recordedPort} is still bound after WebSocketServer.Stop() returned. " +
-                $"Recorded handle 0x{handle.ToInt64():X}, getsockname reports port {boundPort}" +
-                (winsockError != 0 ? $" (Winsock error {winsockError})" : string.Empty) + ".");
-
-            if (boundPort == recordedPort && McpNativeSocket.Close(handle))
-            {
-                if (IsPortFree(recordedPort))
-                {
-                    McpLogger.LogWarning($"Closed the listening socket directly; port {recordedPort} released.");
-                    McpListenerHandleStore.Clear();
-                    return;
-                }
-
                 McpLogger.LogError(
-                    $"The recorded socket was closed but port {recordedPort} is still bound, so something " +
-                    "else is holding it as well.");
-                McpListenerHandleStore.Clear();
+                    $"Port {port} is still bound {context}, and no listening socket in this process is " +
+                    "holding it. The owner is another process, so either stop it or change the port and " +
+                    "point the MCP client at the new one.");
                 return;
             }
 
-            // Keep the record. The port is still held, and while this handle may not be the answer,
-            // discarding it guarantees there is nothing left to try.
+            foreach (IntPtr handle in listeners)
+            {
+                McpLogger.LogWarning(
+                    $"Port {port} is still bound {context}; closing listening socket 0x{handle.ToInt64():X} directly.");
+                McpNativeSocket.Close(handle);
+            }
+
+            if (IsPortFree(port))
+            {
+                McpLogger.LogWarning($"Port {port} released.");
+                return;
+            }
+
             McpLogger.LogError(
-                $"Could not release port {recordedPort} from the recorded handle. Use Reclaim Port and " +
-                "Start Server, and if that also fails the holder is outside this Editor session.");
+                $"Closed {listeners.Count} listening socket(s) but port {port} is still bound, so something " +
+                "outside this process is holding it as well.");
         }
 
         /// <summary>
@@ -303,15 +284,15 @@ namespace McpUnity.Unity
         }
 
         /// <summary>
-        /// Closes whatever listener is still holding the port, using the handle recorded when it
-        /// started, and then starts the server again.
+        /// Closes any listening socket still holding the port and starts the server again.
         ///
         /// This exists because stopping the server can only ever act on the WebSocketServer the
         /// current domain knows about. After a domain reload there is no such object -- the field is
         /// null and StopServer returns immediately -- while the socket that domain opened is still
         /// bound to the port, because destroying a managed object does not close the kernel object
-        /// beneath it. Nothing reachable from Editor code can release it, which is why the port can
-        /// stay taken until the Editor is restarted. The recorded handle is the missing reference.
+        /// beneath it. Nothing reachable from Editor code refers to it, which is why the port can
+        /// stay taken until the Editor is restarted. Scanning the process handle table finds it
+        /// anyway.
         /// </summary>
         public void ReclaimPortAndStartServer()
         {
@@ -322,13 +303,9 @@ namespace McpUnity.Unity
             // unsubscribing, and this runs on the same thread the retry would, so neither can be
             // half way through when the other starts.
             CancelScheduledStart();
-
-            // Stopping already releases the socket when Stop() leaves it open, so by the time this
-            // returns the common case is dealt with. What is left for the reclaim below is a
-            // listener stranded by an earlier domain reload, which no live object refers to.
             StopServer();
 
-            ReclaimRecordedListener(port);
+            ReleaseStrandedListeners(port, "before starting");
 
             StartServerResult result = StartServerInternal(logAddressInUseAsError: true);
             if (result == StartServerResult.Started)
@@ -337,97 +314,9 @@ namespace McpUnity.Unity
                 return;
             }
 
-            McpLogger.LogError(
-                $"Port {port} is still held after reclaiming (result: {result}). No handle recorded by " +
-                "this Editor session is holding it, so the owner is either another process or a " +
-                "listener from an earlier Editor session, and only restarting the Editor can clear " +
-                "that. Alternatively change the port and point the MCP client at the new one.");
+            McpLogger.LogError($"Server did not start on port {port} (result: {result}).");
         }
 
-        /// <summary>
-        /// Closes the recorded listener handle, refusing to touch anything that is not demonstrably
-        /// a socket still bound to the expected port.
-        /// </summary>
-        private static void ReclaimRecordedListener(int port)
-        {
-            if (!McpListenerHandleStore.TryLoad(out int recordedPort, out IntPtr handle))
-            {
-                return;
-            }
-
-            if (IsPortFree(port))
-            {
-                // Nothing is holding it, so the record describes a socket that is already gone.
-                McpListenerHandleStore.Clear();
-                return;
-            }
-
-            int boundPort = McpNativeSocket.GetBoundPort(handle, out int winsockError);
-            McpLogger.LogWarning(
-                $"Reclaiming port {port}: recorded handle 0x{handle.ToInt64():X}, getsockname reports " +
-                $"port {boundPort}" + (winsockError != 0 ? $" (Winsock error {winsockError})" : string.Empty) + ".");
-
-            if (boundPort != port || recordedPort != port)
-            {
-                McpLogger.LogWarning(
-                    $"The recorded handle does not name a socket bound to port {port}, so it will be " +
-                    "left alone.");
-                return;
-            }
-
-            if (McpNativeSocket.Close(handle) && IsPortFree(port))
-            {
-                McpLogger.LogWarning($"Reclaimed port {port} from a listener left behind by an earlier domain reload.");
-                McpListenerHandleStore.Clear();
-                return;
-            }
-
-            McpLogger.LogError($"Could not release port {port} from the recorded handle.");
-        }
-
-        /// <summary>
-        /// Reaches the listening socket's raw handle through websocket-sharp, which exposes no API
-        /// for it.
-        /// </summary>
-        private static bool TryGetListenerHandle(WebSocketServer webSocketServer, out IntPtr handle)
-        {
-            handle = IntPtr.Zero;
-
-            if (webSocketServer == null)
-            {
-                return false;
-            }
-
-            try
-            {
-                FieldInfo listenerField = typeof(WebSocketServer).GetField(
-                    "_listener",
-                    BindingFlags.NonPublic | BindingFlags.Instance);
-
-                if (!(listenerField?.GetValue(webSocketServer) is TcpListener listener))
-                {
-                    McpLogger.LogWarning(
-                        "Could not reach the WebSocketServer listener, so the port cannot be reclaimed " +
-                        "later if a domain reload strands it. This build of websocket-sharp differs " +
-                        "from the one this was written against.");
-                    return false;
-                }
-
-                Socket socket = listener.Server;
-                if (socket == null)
-                {
-                    return false;
-                }
-
-                handle = socket.Handle;
-                return handle != IntPtr.Zero;
-            }
-            catch (Exception ex)
-            {
-                McpLogger.LogWarning($"Could not read the listening socket handle: {ex.Message}");
-                return false;
-            }
-        }
 
         /// <summary>
         /// Try to get a tool by name
@@ -554,14 +443,6 @@ namespace McpUnity.Unity
                 _webSocketServer = webSocketServer;
                 _activeConnectionGeneration = connectionGeneration;
                 McpBackgroundTick.Start();
-
-                // Remember the raw handle while we still have a managed object to read it from. A
-                // domain reload destroys that object without closing the socket underneath it, and
-                // this recorded value is then the only way left to release the port.
-                if (TryGetListenerHandle(webSocketServer, out IntPtr listenerHandle))
-                {
-                    McpListenerHandleStore.Save(McpUnitySettings.Instance.Port, listenerHandle);
-                }
                 McpLogger.LogInfo($"WebSocket server started successfully on {host}:{McpUnitySettings.Instance.Port}.");
                 return StartServerResult.Started;
             }
