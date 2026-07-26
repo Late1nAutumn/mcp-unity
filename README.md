@@ -635,6 +635,68 @@ If you still see this error:
 
 </details>
 
+## Troubleshooting: the port stays in use after the server stops
+
+Symptom: starting the server reports `AddressAlreadyInUse`, and it keeps reporting it after
+pressing Stop, after re-entering Play mode, and after recompiling. Only restarting the Editor
+clears it.
+
+### What causes it
+
+A listening socket is a kernel object owned by the *process*, not by the C# object that opened it.
+A domain reload destroys every managed object without closing the sockets underneath them. So if
+the socket is still open when the reload happens, it stays bound to the port inside the Unity
+process while the object that could close it no longer exists — and nothing left in the Editor can
+reach it.
+
+Two things conspired to leave it open:
+
+- **`WebSocketServer.Stop()` does not reliably close the listener.** Measured in the Editor: it
+  returned, threw nothing and logged nothing, while `netstat` still showed the port `LISTENING`
+  under that same Unity process. Its own diagnostics never surfaced because MCP Unity assigns an
+  empty `Log.Output`, which discards everything websocket-sharp reports.
+- **`StopServer()` returns immediately when its server field is null**, which is exactly the state
+  a domain reload leaves behind. Pressing Stop after a reload therefore did nothing at all, at the
+  precise moment it was needed most.
+
+### What the fix does
+
+`StopServer()` no longer takes `Stop()` at its word. Before clearing its reference, it reaches the
+`TcpListener` the server holds and closes that socket itself. Closing happens while the object is
+still in hand — the only moment it can be done — so nothing is left stranded for the reload to
+orphan.
+
+Alongside that, a failed start no longer abandons its server object. Cleanup used to be guarded by
+`IsListening`, which a throwing `Start()` leaves false, so each retry in the reconnect ladder
+leaked a server whose socket was never closed.
+
+### What was tried first, and why it is gone
+
+An earlier fix searched for the stranded socket after the fact, sweeping every handle value in the
+process and asking Winsock what each one was. **Do not reintroduce this.** Socket calls on handles
+Winsock does not own can block indefinitely — the Editor is full of such handles, including its own
+IPC pipes. In practice it hung the Editor inside `OnBeforeAssemblyReload` for minutes, and the
+request left pending kept the process object alive after the process was killed, so the port stayed
+bound for roughly twenty more minutes before the kernel released it.
+
+Two related dead ends, for the record:
+
+- **Remembering the handle when the listener starts does not work.** Handle values are indexes into
+  the process handle table and get recycled, so a value saved earlier can name a completely
+  different socket by the time it is used.
+- **`SO_REUSEADDR` is not a workaround on Windows.** It permits binding a port that is actively
+  being listened on, producing two listeners at once with connections delivered to whichever wins.
+
+### If you are looking at this while it is stuck
+
+- `netstat -ano -p tcp` lists **IPv4 only**. The server binds `localhost`, which resolves to `::1`
+  first on a dual-stack machine, so an IPv4-only listing shows nothing while the listener is very
+  much alive. Use `-p tcpv6` as well.
+- `Get-NetTCPConnection` collapses duplicate listeners into one row, hiding exactly the case worth
+  seeing. Prefer raw `netstat`.
+- A port still bound under a PID that no longer exists is not permanent and does not need a reboot.
+  It is released once the kernel finishes tearing the dead process down.
+
 ## Troubleshooting: WSL2 (Windows 11) networking
 
 When running the MCP (Node.js) server inside WSL2 while Unity runs on Windows 11, connecting to `ws://localhost:8090/McpUnity` may fail with `ECONNREFUSED`.
