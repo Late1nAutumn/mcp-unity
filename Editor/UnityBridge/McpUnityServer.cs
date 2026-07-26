@@ -12,6 +12,7 @@ using WebSocketSharp.Server;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using UnityEditor.Callbacks;
 
 namespace McpUnity.Unity
@@ -183,57 +184,101 @@ namespace McpUnity.Unity
             }
             finally
             {
+                // Before the field is cleared, because clearing it is what makes the socket
+                // unreachable for good.
+                CloseListenerSocket(_webSocketServer, McpUnitySettings.Instance.Port, verifyReleased: true);
+
                 _webSocketServer = null;
                 Clients.Clear();
-
-                ReleaseStrandedListeners(McpUnitySettings.Instance.Port, "after WebSocketServer.Stop() returned");
 
                 McpLogger.LogInfo("WebSocket server stopped and resources cleaned up.");
             }
         }
 
         /// <summary>
-        /// Closes any listening socket still holding the port once Stop() has returned.
+        /// Closes the socket the server listens on, rather than trusting Stop() to have done it.
         ///
-        /// Stop() cannot be taken at its word. Observed in the Editor: it runs to completion,
-        /// returns without throwing and logs nothing, while the port stays taken -- so the next
-        /// start fails with AddressAlreadyInUse even though the stop looked completely clean.
+        /// Stop() cannot be taken at its word. Measured in the Editor: it returned, threw nothing
+        /// and logged nothing, while netstat still showed the port LISTENING under this very
+        /// process. That abandoned socket is what a domain reload then strands -- the managed
+        /// object is destroyed, the kernel socket is not, so the port stays held with nothing left
+        /// in the Editor able to reach it, and every later start fails with AddressAlreadyInUse.
+        ///
+        /// The listener is reached through the field that holds it, never searched for. An earlier
+        /// version swept every handle value in the process asking Winsock what each one was. That
+        /// hung the Editor outright: socket calls on handles Winsock does not own can block forever
+        /// on things like the Editor's IPC pipes, and the request left pending kept the process
+        /// object alive after the process was killed, so the port stayed bound until the machine
+        /// was rebooted. Reaching for the one socket we already know about touches nothing else.
         /// </summary>
-        private static void ReleaseStrandedListeners(int port, string context)
+        /// <param name="webSocketServer">The server whose listener should be closed.</param>
+        /// <param name="port">Port to verify against when <paramref name="verifyReleased"/> is set.</param>
+        /// <param name="verifyReleased">
+        /// Whether to confirm the port came free afterwards. Skipped when the server never managed
+        /// to bind, since the port being taken is what went wrong in the first place.
+        /// </param>
+        private static void CloseListenerSocket(WebSocketServer webSocketServer, int port, bool verifyReleased)
         {
-            // Whether the port came free is decided by trying to bind it. A bind either succeeds or
-            // it does not, with no interpretation standing between the answer and the question.
-            if (IsPortFree(port))
+            if (webSocketServer == null)
             {
                 return;
             }
 
-            List<IntPtr> listeners = McpNativeSocket.FindListeners(port);
-            if (listeners.Count == 0)
+            TcpListener listener = null;
+            try
             {
-                McpLogger.LogError(
-                    $"Port {port} is still bound {context}, and no listening socket in this process is " +
-                    "holding it. The owner is another process, so either stop it or change the port and " +
-                    "point the MCP client at the new one.");
-                return;
+                FieldInfo field = typeof(WebSocketServer).GetField(
+                    "_listener", BindingFlags.Instance | BindingFlags.NonPublic);
+                listener = field?.GetValue(webSocketServer) as TcpListener;
+            }
+            catch (Exception ex)
+            {
+                McpLogger.LogWarning($"Could not reach the listening socket to close it: {ex.Message}");
             }
 
-            foreach (IntPtr handle in listeners)
+            if (listener == null)
             {
                 McpLogger.LogWarning(
-                    $"Port {port} is still bound {context}; closing listening socket 0x{handle.ToInt64():X} directly.");
-                McpNativeSocket.Close(handle);
-            }
-
-            if (IsPortFree(port))
-            {
-                McpLogger.LogWarning($"Port {port} released.");
+                    "The WebSocket server exposed no listener to close. If the port turns out to still " +
+                    "be bound, restarting the Editor is the only way to get it back.");
                 return;
             }
 
-            McpLogger.LogError(
-                $"Closed {listeners.Count} listening socket(s) but port {port} is still bound, so something " +
-                "outside this process is holding it as well.");
+            // Read before Stop(), which drops its reference to the socket that is actually bound.
+            Socket socket = listener.Server;
+
+            try
+            {
+                listener.Stop();
+            }
+            catch (Exception ex)
+            {
+                McpLogger.LogWarning($"Error stopping the listener: {ex.Message}");
+            }
+
+            // Stop() does nothing when the listener already considers itself inactive, which is
+            // exactly the case this method exists for, so the socket is closed directly as well.
+            if (socket != null)
+            {
+                try
+                {
+                    socket.Close();
+                }
+                catch (Exception ex)
+                {
+                    McpLogger.LogWarning($"Error closing the listening socket: {ex.Message}");
+                }
+            }
+
+            if (!verifyReleased || IsPortFree(port))
+            {
+                return;
+            }
+
+            McpLogger.LogWarning(
+                $"Port {port} is still bound immediately after its listening socket was closed. Windows " +
+                "can take a moment to tear an endpoint down, so this is usually temporary -- starting " +
+                "the server retries until the port frees up.");
         }
 
         /// <summary>
@@ -282,41 +327,6 @@ namespace McpUnity.Unity
                 }
             }
         }
-
-        /// <summary>
-        /// Closes any listening socket still holding the port and starts the server again.
-        ///
-        /// This exists because stopping the server can only ever act on the WebSocketServer the
-        /// current domain knows about. After a domain reload there is no such object -- the field is
-        /// null and StopServer returns immediately -- while the socket that domain opened is still
-        /// bound to the port, because destroying a managed object does not close the kernel object
-        /// beneath it. Nothing reachable from Editor code refers to it, which is why the port can
-        /// stay taken until the Editor is restarted. Scanning the process handle table finds it
-        /// anyway.
-        /// </summary>
-        public void ReclaimPortAndStartServer()
-        {
-            int port = McpUnitySettings.Instance.Port;
-
-            // Take the retry ladder out of the picture first. It is a deadline checked from
-            // EditorApplication.update rather than a blocking loop, so cancelling is just
-            // unsubscribing, and this runs on the same thread the retry would, so neither can be
-            // half way through when the other starts.
-            CancelScheduledStart();
-            StopServer();
-
-            ReleaseStrandedListeners(port, "before starting");
-
-            StartServerResult result = StartServerInternal(logAddressInUseAsError: true);
-            if (result == StartServerResult.Started)
-            {
-                McpLogger.LogInfo($"Server started on port {port}.");
-                return;
-            }
-
-            McpLogger.LogError($"Server did not start on port {port} (result: {result}).");
-        }
-
 
         /// <summary>
         /// Try to get a tool by name
@@ -597,10 +607,11 @@ namespace McpUnity.Unity
 
             try
             {
-                if (webSocketServer.IsListening)
-                {
-                    webSocketServer.Stop();
-                }
+                // Unconditionally, not just when IsListening. A start that threw leaves IsListening
+                // false, which used to skip this entirely and abandon the server object -- and with
+                // it any socket it had already opened. The retry ladder made one of those on every
+                // failed attempt.
+                webSocketServer.Stop();
             }
             catch (Exception ex)
             {
@@ -608,6 +619,8 @@ namespace McpUnity.Unity
             }
             finally
             {
+                CloseListenerSocket(webSocketServer, McpUnitySettings.Instance.Port, verifyReleased: false);
+
                 if (ReferenceEquals(_webSocketServer, webSocketServer))
                 {
                     _webSocketServer = null;
