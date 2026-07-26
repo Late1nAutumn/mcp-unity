@@ -183,12 +183,22 @@ namespace McpUnity.Unity
             }
             
             //Repaint();
-            
+
             GUI.enabled = true;
             EditorGUILayout.EndHorizontal();
 
-            EditorGUILayout.Space(); 
-            
+            EditorGUILayout.Space();
+
+            GUI.enabled = true;
+            if (GUILayout.Button(new GUIContent("Reclaim Port and Start Server",
+                "Closes whatever listener is still holding the port using the handle recorded when it started, then starts the server. Use this when starting keeps reporting the port as already in use: a domain reload leaves the old listening socket bound with no object left to close it, and Stop Server cannot reach it. Cancels any restart currently being retried."),
+                GUILayout.Height(24)))
+            {
+                mcpUnityServer.ReclaimPortAndStartServer();
+            }
+
+            EditorGUILayout.Space();
+
             EditorGUILayout.LabelField("Connected Clients", EditorStyles.boldLabel);
             EditorGUILayout.BeginVertical("box"); // Keep the default gray box for the container
 

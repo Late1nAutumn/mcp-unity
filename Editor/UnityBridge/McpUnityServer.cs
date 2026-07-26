@@ -11,6 +11,7 @@ using McpUnity.Utils;
 using WebSocketSharp.Server;
 using System.IO;
 using System.Net.Sockets;
+using System.Reflection;
 using UnityEditor.Callbacks;
 
 namespace McpUnity.Unity
@@ -184,7 +185,134 @@ namespace McpUnity.Unity
             {
                 _webSocketServer = null;
                 Clients.Clear();
+
+                // The listener this recorded is gone, so the record must not outlive it -- otherwise
+                // the reclaim action would later act on a handle that has already been closed.
+                McpListenerHandleStore.Clear();
+
                 McpLogger.LogInfo("WebSocket server stopped and resources cleaned up.");
+            }
+        }
+
+        /// <summary>
+        /// Closes whatever listener is still holding the port, using the handle recorded when it
+        /// started, and then starts the server again.
+        ///
+        /// This exists because stopping the server can only ever act on the WebSocketServer the
+        /// current domain knows about. After a domain reload there is no such object -- the field is
+        /// null and StopServer returns immediately -- while the socket that domain opened is still
+        /// bound to the port, because destroying a managed object does not close the kernel object
+        /// beneath it. Nothing reachable from Editor code can release it, which is why the port can
+        /// stay taken until the Editor is restarted. The recorded handle is the missing reference.
+        /// </summary>
+        public void ReclaimPortAndStartServer()
+        {
+            int port = McpUnitySettings.Instance.Port;
+
+            // Take the retry ladder out of the picture first. It is a deadline checked from
+            // EditorApplication.update rather than a blocking loop, so cancelling is just
+            // unsubscribing, and this runs on the same thread the retry would, so neither can be
+            // half way through when the other starts.
+            CancelScheduledStart();
+            StopServer();
+
+            ReclaimRecordedListener(port);
+
+            StartServerResult result = StartServerInternal(logAddressInUseAsError: true);
+            if (result == StartServerResult.Started)
+            {
+                McpLogger.LogInfo($"Server started on port {port}.");
+            }
+            else
+            {
+                McpLogger.LogError($"Server did not start after reclaiming port {port} (result: {result}).");
+            }
+        }
+
+        /// <summary>
+        /// Closes the recorded listener handle, refusing to touch anything that is not demonstrably
+        /// a socket bound to the expected port.
+        /// </summary>
+        private static void ReclaimRecordedListener(int port)
+        {
+            if (!McpListenerHandleStore.TryLoad(out int recordedPort, out IntPtr handle))
+            {
+                McpLogger.LogWarning(
+                    "No listener handle was recorded for this Editor session, so there is nothing to " +
+                    "reclaim. If the port is taken, the holder is either another process or a listener " +
+                    "from an earlier Editor session, and only restarting the Editor can clear that.");
+                return;
+            }
+
+            int boundPort = McpNativeSocket.GetBoundPort(handle);
+            if (boundPort < 0)
+            {
+                McpLogger.LogWarning("The recorded listener handle is no longer a bound socket; nothing to reclaim.");
+                McpListenerHandleStore.Clear();
+                return;
+            }
+
+            if (boundPort != port || recordedPort != port)
+            {
+                McpLogger.LogWarning(
+                    $"The recorded handle is bound to port {boundPort}, not {port}, so it is not the " +
+                    "listener we are looking for and will be left alone.");
+                McpListenerHandleStore.Clear();
+                return;
+            }
+
+            if (McpNativeSocket.Close(handle))
+            {
+                McpLogger.LogWarning($"Reclaimed port {port} from a listener left behind by an earlier domain reload.");
+                McpListenerHandleStore.Clear();
+            }
+            else
+            {
+                McpLogger.LogError($"Could not close the listener still holding port {port}.");
+            }
+        }
+
+        /// <summary>
+        /// Reaches the listening socket's raw handle through websocket-sharp, which exposes no API
+        /// for it.
+        /// </summary>
+        private static bool TryGetListenerHandle(WebSocketServer webSocketServer, out IntPtr handle)
+        {
+            handle = IntPtr.Zero;
+
+            if (webSocketServer == null)
+            {
+                return false;
+            }
+
+            try
+            {
+                FieldInfo listenerField = typeof(WebSocketServer).GetField(
+                    "_listener",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+
+                if (!(listenerField?.GetValue(webSocketServer) is TcpListener listener))
+                {
+                    McpLogger.LogWarning(
+                        "Could not reach the WebSocketServer listener, so the port cannot be reclaimed " +
+                        "later if a domain reload strands it. This build of websocket-sharp differs " +
+                        "from the one this was written against.");
+                    return false;
+                }
+
+                Socket socket = listener.Server;
+                if (socket == null)
+                {
+                    return false;
+                }
+
+                handle = socket.Handle;
+                return handle != IntPtr.Zero;
+            }
+            catch (Exception ex)
+            {
+                McpLogger.LogWarning($"Could not read the listening socket handle: {ex.Message}");
+                return false;
             }
         }
 
@@ -313,6 +441,14 @@ namespace McpUnity.Unity
                 _webSocketServer = webSocketServer;
                 _activeConnectionGeneration = connectionGeneration;
                 McpBackgroundTick.Start();
+
+                // Remember the raw handle while we still have a managed object to read it from. A
+                // domain reload destroys that object without closing the socket underneath it, and
+                // this recorded value is then the only way left to release the port.
+                if (TryGetListenerHandle(webSocketServer, out IntPtr listenerHandle))
+                {
+                    McpListenerHandleStore.Save(McpUnitySettings.Instance.Port, listenerHandle);
+                }
                 McpLogger.LogInfo($"WebSocket server started successfully on {host}:{McpUnitySettings.Instance.Port}.");
                 return StartServerResult.Started;
             }
