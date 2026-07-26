@@ -92,18 +92,22 @@ namespace McpUnity.Unity
             
             // Port configuration
             EditorGUILayout.BeginHorizontal();
-            int newPort = EditorGUILayout.IntField("Connection Port", settings.Port);
-            if (newPort < 1 || newPort > 65536)
+            // Delayed so the value arrives once, on Enter or focus loss. A plain IntField reports
+            // after every keystroke, so typing 8091 walked the server through ports 8, 80 and 809,
+            // restarting it onto each one in turn and leaving a listener behind on every port it
+            // passed through.
+            int newPort = EditorGUILayout.DelayedIntField("Connection Port", settings.Port);
+            if (newPort < 1 || newPort > 65535)
             {
-                newPort = settings.Port;
                 Debug.LogError($"{newPort} is an invalid port number. Please enter a number between 1 and 65535.");
+                newPort = settings.Port;
             }
-            
+
             if (newPort != settings.Port)
             {
                 settings.Port = newPort;
                 settings.SaveSettings();
-                mcpUnityServer.RestartServer();
+                McpLogger.LogWarning($"Connection port changed to {newPort}. Press Start Server to apply it.");
             }
             EditorGUILayout.EndHorizontal();
             
@@ -143,8 +147,7 @@ namespace McpUnity.Unity
             {
                 settings.AllowRemoteConnections = allowRemoteConnections;
                 settings.SaveSettings();
-                // Restart server to apply binding change
-                mcpUnityServer.RestartServer();
+                McpLogger.LogWarning("Connection binding changed. Press Start Server to apply it.");
             }
             
             EditorGUILayout.Space();
